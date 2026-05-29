@@ -91,6 +91,14 @@ mod imp {
             obj.set_default_size(600, 60);
             obj.set_resizable(true);
 
+            // Explicit accessibility wiring for AT-SPI / Orca. Layer-shell
+            // surfaces don't always get the default Window role + name wiring
+            // that xdg-shell toplevels receive, so Orca's "present title bar"
+            // can come up empty. Setting both the role and the Label property
+            // forces the name into the AT-SPI tree.
+            obj.set_accessible_role(gtk4::AccessibleRole::Window);
+            obj.update_property(&[gtk4::accessible::Property::Label("System Tray")]);
+
             // Configure the horizontal items box
             self.items_box
                 .set_orientation(gtk4::Orientation::Horizontal);
