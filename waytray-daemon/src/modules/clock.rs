@@ -6,8 +6,18 @@ use async_trait::async_trait;
 use chrono::{Local, Timelike};
 use tokio::sync::RwLock;
 
+use std::path::PathBuf;
 use crate::config::ClockModuleConfig;
-use super::{Module, ModuleContext, ModuleItem};
+use super::{Module, ModuleContext, ModuleItem, ItemAction};
+
+/// Check if a command exists in PATH
+fn which(cmd: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH")?
+        .to_str()?
+        .split(':')
+        .map(|dir| PathBuf::from(dir).join(cmd))
+        .find(|path| path.is_file())
+}
 
 /// Clock module that displays the current time
 pub struct ClockModule {
@@ -25,6 +35,12 @@ impl ClockModule {
         let time_str = now.format(&config.format).to_string();
         let date_str = now.format(&config.date_format).to_string();
 
+        let actions = if config.click_command.is_empty() {
+            Vec::new()
+        } else {
+            vec![ItemAction::default_action("click", "Open")]
+        };
+
         ModuleItem {
             id: "clock:time".to_string(),
             module: "clock".to_string(),
@@ -34,7 +50,7 @@ impl ClockModule {
             icon_width: 0,
             icon_height: 0,
             tooltip: Some(date_str),
-            actions: Vec::new(),
+            actions,
         }
     }
 }
@@ -85,8 +101,31 @@ impl Module for ClockModule {
         tracing::info!("Clock module stopped");
     }
 
-    async fn invoke_action(&self, _item_id: &str, _action_id: &str, _x: i32, _y: i32) {
-        // Clock module has no actions
+    async fn invoke_action(&self, _item_id: &str, action_id: &str, _x: i32, _y: i32) {
+        if action_id == "click" {
+            let config = self.config.read().await;
+            if !config.click_command.is_empty() {
+                let cmd = config.click_command.split_whitespace().next().unwrap_or("");
+                if !cmd.is_empty() && which(cmd).is_none() {
+                    tracing::warn!("Clock click_command: '{}' not found in PATH", cmd);
+                    let _ = tokio::process::Command::new("notify-send")
+                        .args([
+                            "--app-name=WayTray",
+                            "Command not found",
+                            &format!("'{}' is not installed or not in PATH.", cmd),
+                        ])
+                        .spawn();
+                    return;
+                }
+                tracing::info!("Clock click: spawning {}", config.click_command);
+                if let Err(e) = tokio::process::Command::new("sh")
+                    .args(["-c", &config.click_command])
+                    .spawn()
+                {
+                    tracing::error!("Failed to run clock click_command: {e}");
+                }
+            }
+        }
     }
 
     async fn reload_config(&self, config: &crate::config::Config) -> bool {

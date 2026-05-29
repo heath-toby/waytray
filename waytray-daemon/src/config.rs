@@ -139,6 +139,10 @@ pub struct ClockModuleConfig {
     /// Date format for tooltip (strftime format)
     /// Default: "%A, %B %d, %Y" (e.g., "Monday, January 15, 2024")
     pub date_format: String,
+    /// Command to run when the clock is clicked
+    /// Default: "" (no action)
+    /// Example: "waynotify-client" to open notification history
+    pub click_command: String,
 }
 
 impl Default for ClockModuleConfig {
@@ -147,6 +151,7 @@ impl Default for ClockModuleConfig {
             enabled: true,
             format: "%H:%M".to_string(),
             date_format: "%A, %B %d, %Y".to_string(),
+            click_command: String::new(),
         }
     }
 }
@@ -468,6 +473,7 @@ enabled = true
 # enabled = true
 # format = "%H:%M"
 # date_format = "%A, %B %d, %Y"
+# click_command = "waynotify-client"  # Command to run when clock is clicked (requires waynotify)
 
 # Uncomment to enable system (CPU/memory/temperature) module
 # [modules.system]
