@@ -70,6 +70,13 @@ trait StatusNotifierItem {
     #[zbus(property, name = "ToolTip")]
     fn tool_tip(&self) -> zbus::Result<OwnedValue>;
 
+    /// Ayatana SNI extension: a plain-text accessible description that some
+    /// apps (notably nm-applet) use instead of the standard ToolTip struct.
+    /// Properties returning `NoSuchProperty` are normal here — we ask for it
+    /// best-effort and fall back to ToolTip when missing.
+    #[zbus(property)]
+    fn icon_accessible_desc(&self) -> zbus::Result<String>;
+
     #[zbus(property)]
     fn menu(&self) -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
 
@@ -335,6 +342,14 @@ impl Host {
                 cache_icon
                     .update_icon(&service_icon, icon_name, pixmap, width, height)
                     .await;
+
+                // Apps using the Ayatana extension (e.g. nm-applet) keep their
+                // human-readable state in IconAccessibleDesc and never emit
+                // NewToolTip. Their description tracks the icon, so refresh
+                // the tooltip whenever the icon changes too — fetch_tooltip
+                // falls back to IconAccessibleDesc internally.
+                let tooltip = fetch_tooltip(&proxy).await;
+                cache_icon.update_tooltip(&service_icon, tooltip).await;
             }
         });
 
@@ -685,6 +700,17 @@ async fn fetch_tooltip(proxy: &StatusNotifierItemProxy<'_>) -> Option<String> {
             }
         }
     }
+
+    // Fallback: Ayatana SNI extension. nm-applet and friends omit ToolTip
+    // entirely and publish their human-readable state through
+    // IconAccessibleDesc (e.g. "Wi-Fi network connection \"S_TEST\" active:
+    // S_TEST (45%)"). When ToolTip isn't useful, surface that instead.
+    if let Ok(desc) = proxy.icon_accessible_desc().await {
+        if !desc.is_empty() {
+            return Some(desc);
+        }
+    }
+
     None
 }
 

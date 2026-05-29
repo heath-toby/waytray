@@ -24,8 +24,12 @@ gdk-pixbuf = "0.20"
 glib = "0.20"
 gio = "0.20"
 
-# Async runtime
+# Async runtime — used only on the signal-listener worker thread, see
+# daemon_proxy::spawn_change_listener. The main GTK thread uses glib's
+# executor exclusively.
 tokio = { workspace = true }
+futures = "0.3"
+async-channel = "2"
 
 # Serialization
 serde = { workspace = true }
@@ -38,10 +42,6 @@ tracing-subscriber = { workspace = true }
 # Error handling
 thiserror = { workspace = true }
 anyhow = { workspace = true }
-
-# Async utilities
-futures = "0.3"
-async-channel = "2"
 
 # Wayland layer shell support (for overlay windows)
 gtk4-layer-shell = "0.5"

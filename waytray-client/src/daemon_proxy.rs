@@ -119,17 +119,6 @@ impl DaemonClient {
         Ok(())
     }
 
-    /// Wait for items changed signal (legacy - blocks until signal received)
-    pub async fn wait_for_items_changed(&self) -> anyhow::Result<()> {
-        use futures::StreamExt;
-        let mut stream = self.proxy.receive_items_changed().await?;
-        stream
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("D-Bus signal stream ended unexpectedly"))?;
-        Ok(())
-    }
-
     // =========================================================================
     // New Module API
     // =========================================================================
@@ -164,18 +153,6 @@ impl DaemonClient {
         Ok(())
     }
 
-    /// Wait for module items changed signal (blocks until signal received)
-    pub async fn wait_for_module_items_changed(&self) -> anyhow::Result<String> {
-        use futures::StreamExt;
-        let mut stream = self.proxy.receive_module_items_changed().await?;
-        let signal = stream
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("D-Bus signal stream ended unexpectedly"))?;
-        let args = signal.args()?;
-        Ok(args.module_name)
-    }
-
     // =========================================================================
     // Menu API
     // =========================================================================
@@ -191,4 +168,89 @@ impl DaemonClient {
         self.proxy.activate_menu_item(item_id, menu_item_id).await?;
         Ok(())
     }
+}
+
+/// Spawn a worker thread that subscribes to the daemon's `ItemsChanged` signal
+/// and forwards each notification through the returned channel.
+///
+/// The worker runs zbus on its own dedicated tokio runtime, completely isolated
+/// from the GTK main loop. Previous attempts to await zbus signal streams
+/// directly under `glib::spawn_future_local` didn't reliably surface updates —
+/// likely because the zbus stream's cross-runtime waker wasn't waking GLib's
+/// main context. By running zbus on a thread that owns its own executor, we
+/// remove that coupling: the worker handles all the D-Bus plumbing, and the
+/// main thread just `recv().await`s on an `async_channel`, which is a simple
+/// glib-friendly primitive.
+///
+/// Each received item carries no payload — the consumer should call
+/// `DaemonClient::get_all_module_items()` and apply an incremental diff.
+///
+/// If the worker thread fails to start or the signal subscription drops, the
+/// worker retries after a 1-second backoff. The receiver stays open for the
+/// lifetime of the process.
+pub fn spawn_change_listener() -> async_channel::Receiver<()> {
+    let (tx, rx) = async_channel::unbounded::<()>();
+
+    std::thread::Builder::new()
+        .name("waytray-signal-listener".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!(
+                        "Signal listener: failed to build tokio runtime: {}",
+                        e
+                    );
+                    return;
+                }
+            };
+            rt.block_on(signal_listener_loop(tx));
+        })
+        .expect("spawn signal listener thread");
+
+    rx
+}
+
+/// Reconnect loop for the signal worker. Runs until the receiver is dropped.
+async fn signal_listener_loop(tx: async_channel::Sender<()>) {
+    loop {
+        match run_signal_listener(&tx).await {
+            Ok(()) => {
+                tracing::warn!("Signal listener: stream ended, reconnecting in 1s");
+            }
+            Err(e) => {
+                tracing::warn!("Signal listener error: {}; reconnecting in 1s", e);
+            }
+        }
+
+        if tx.is_closed() {
+            tracing::debug!("Signal listener: receiver dropped, exiting");
+            return;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// One subscription session. Returns Ok when the stream ends naturally.
+async fn run_signal_listener(tx: &async_channel::Sender<()>) -> anyhow::Result<()> {
+    use futures::StreamExt;
+
+    let connection = Connection::session().await?;
+    let proxy = WayTrayDaemonProxy::new(&connection).await?;
+    let mut stream = proxy.receive_items_changed().await?;
+
+    tracing::info!("Signal listener: subscribed to ItemsChanged");
+
+    while stream.next().await.is_some() {
+        if tx.send(()).await.is_err() {
+            // Receiver dropped; we're done.
+            return Ok(());
+        }
+    }
+
+    Ok(())
 }

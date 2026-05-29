@@ -219,7 +219,17 @@ impl WayTrayWindow {
         window
     }
 
-    /// Connect to the WayTray daemon and start listening for updates
+    /// Connect to the WayTray daemon, fetch the initial item list, and start
+    /// the live-update listener.
+    ///
+    /// Live updates are driven by a worker thread (see
+    /// `daemon_proxy::spawn_change_listener`) that owns the zbus subscription
+    /// on its own tokio runtime. It pushes a notification into an
+    /// `async_channel` for every `ItemsChanged` signal; the future spawned by
+    /// `start_live_updates` awaits on that channel and calls `refresh_items`.
+    /// The diff in `ModuleItemWidget::update_item_if_changed` keeps the actual
+    /// GTK work to only widgets whose data really changed, so screen readers
+    /// don't re-announce untouched items.
     fn connect_to_daemon(&self) {
         let window = self.clone();
 
@@ -227,13 +237,10 @@ impl WayTrayWindow {
             match DaemonClient::new().await {
                 Ok(client) => {
                     let client = Arc::new(client);
-                    window.imp().client.replace(Some(client.clone()));
+                    window.imp().client.replace(Some(client));
 
-                    // Fetch initial items
                     window.refresh_items().await;
-
-                    // Listen for changes
-                    window.listen_for_changes(client);
+                    window.start_live_updates();
                 }
                 Err(e) => {
                     tracing::error!("Failed to connect to daemon: {}", e);
@@ -243,6 +250,25 @@ impl WayTrayWindow {
                     ));
                 }
             }
+        });
+    }
+
+    /// Start the live-update consumer on the GTK main loop.
+    ///
+    /// The actual D-Bus signal subscription happens off-thread (see
+    /// `daemon_proxy::spawn_change_listener`); this just awaits notifications
+    /// and refreshes the UI when one arrives.
+    fn start_live_updates(&self) {
+        let rx = crate::daemon_proxy::spawn_change_listener();
+        let window = self.clone();
+
+        glib::spawn_future_local(async move {
+            tracing::info!("Live updates: main-thread consumer started");
+            while rx.recv().await.is_ok() {
+                tracing::debug!("Live updates: ItemsChanged notification received");
+                window.refresh_items().await;
+            }
+            tracing::warn!("Live updates: notification channel closed");
         });
     }
 
@@ -454,28 +480,6 @@ impl WayTrayWindow {
             child = widget.next_sibling();
         }
         None
-    }
-
-    /// Listen for item changes from the daemon
-    fn listen_for_changes(&self, client: Arc<DaemonClient>) {
-        let window = self.clone();
-
-        glib::spawn_future_local(async move {
-            loop {
-                // Listen for both legacy and module signals
-                match client.wait_for_items_changed().await {
-                    Ok(()) => {
-                        tracing::debug!("Items changed, refreshing");
-                        window.refresh_items().await;
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to receive item changes: {}", e);
-                        // Wait a bit before retrying
-                        glib::timeout_future(std::time::Duration::from_secs(1)).await;
-                    }
-                }
-            }
-        });
     }
 
     /// Activate a module item (invoke default action)

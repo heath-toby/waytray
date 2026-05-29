@@ -72,6 +72,9 @@ mod imp {
             obj.append(&self.icon);
             obj.append(&self.label);
 
+            // Add CSS class for targeting from bar-mode styles
+            obj.add_css_class("module-item-widget");
+
             // Make focusable
             obj.set_focusable(true);
 
@@ -149,27 +152,38 @@ impl ModuleItemWidget {
         };
 
         if needs_update {
-            // Only update the visual elements, not accessible properties
-            // unless the label actually changed
-            let label_changed = {
+            // Compute which specific fields changed so we only touch the
+            // matching accessible properties. Label and Description map to
+            // distinct AT-SPI properties and have to be gated independently —
+            // SNI items like Blueman keep a constant title ("blueman") but
+            // change their tooltip ("Bluetooth Active" → "Bluetooth Disabled"),
+            // so if we gated Description on label_changed we'd never propagate
+            // tooltip updates to Orca.
+            let (label_changed, tooltip_changed) = {
                 let current = imp.item_data.borrow();
-                current.as_ref().map(|c| &c.label) != Some(&item.label)
+                let label_changed =
+                    current.as_ref().map(|c| &c.label) != Some(&item.label);
+                let tooltip_changed =
+                    current.as_ref().map(|c| &c.tooltip) != Some(&item.tooltip);
+                (label_changed, tooltip_changed)
             };
 
             imp.label.set_text(&item.label);
             self.update_icon(item);
 
-            if let Some(tooltip) = &item.tooltip {
-                self.set_tooltip_text(Some(tooltip));
-            }
+            self.set_tooltip_text(item.tooltip.as_deref());
 
-            // Only update accessible properties if label changed
-            // This prevents Orca from re-announcing unchanged items
             if label_changed {
                 self.update_property(&[gtk4::accessible::Property::Label(&item.label)]);
-                if let Some(tooltip) = &item.tooltip {
-                    self.update_property(&[gtk4::accessible::Property::Description(tooltip)]);
-                }
+            }
+
+            if tooltip_changed {
+                // Description is what Orca reads as the "description" of the
+                // focused item. Keep it in sync with the tooltip even when the
+                // label is stable. Clear it explicitly when the tooltip is
+                // removed so we don't leave stale text in the a11y tree.
+                let description = item.tooltip.as_deref().unwrap_or("");
+                self.update_property(&[gtk4::accessible::Property::Description(description)]);
             }
 
             *imp.item_data.borrow_mut() = Some(item.clone());
