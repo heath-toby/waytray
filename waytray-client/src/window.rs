@@ -14,6 +14,12 @@ use crate::menu_popover::MenuPopover;
 use crate::module_item::ModuleItemWidget;
 use waytray_daemon::ModuleItem;
 
+thread_local! {
+    /// Thread-local used to pass bar_mode into GObject constructed() since
+    /// GObject construction doesn't support custom constructor arguments.
+    static BAR_MODE_INIT: Cell<bool> = const { Cell::new(false) };
+}
+
 mod imp {
     use super::*;
     use gtk4::subclass::application_window::ApplicationWindowImpl;
@@ -37,6 +43,8 @@ mod imp {
         pub last_keyboard_interaction: Cell<Option<std::time::Instant>>,
         /// Pending close - can be cancelled by keyboard interaction
         pub pending_close_id: Cell<u64>,
+        /// Whether the window is in persistent bar mode
+        pub bar_mode: Cell<bool>,
     }
 
     impl Default for WayTrayWindow {
@@ -52,6 +60,7 @@ mod imp {
                 suppress_close_until: Cell::new(None),
                 last_keyboard_interaction: Cell::new(None),
                 pending_close_id: Cell::new(0),
+                bar_mode: Cell::new(false),
             }
         }
     }
@@ -69,32 +78,46 @@ mod imp {
 
             let obj = self.obj();
 
+            // Read bar_mode from thread-local (set before GObject construction)
+            let bar_mode = BAR_MODE_INIT.get();
+            self.bar_mode.set(bar_mode);
+
             // Initialize layer shell if available (must be called before window is realized)
             if gtk4_layer_shell::is_supported() {
-                tracing::info!("Layer shell supported, using overlay layer");
                 obj.init_layer_shell();
-                obj.set_layer(Layer::Overlay);
 
                 // Anchor to top edge, stretch across full width
                 obj.set_anchor(Edge::Top, true);
                 obj.set_anchor(Edge::Left, true);
                 obj.set_anchor(Edge::Right, true);
 
-                // Allow keyboard interaction
-                obj.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::OnDemand);
+                if bar_mode {
+                    tracing::info!("Layer shell supported, using top layer (bar mode)");
+                    obj.set_layer(Layer::Top);
+                    obj.auto_exclusive_zone_enable();
+                    obj.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::None);
+                } else {
+                    tracing::info!("Layer shell supported, using overlay layer (popup mode)");
+                    obj.set_layer(Layer::Overlay);
+                    obj.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::OnDemand);
+                }
             } else {
                 tracing::info!("Layer shell not supported, using regular window");
             }
 
             // Configure window
             obj.set_title(Some("System Tray"));
-            obj.set_default_size(600, 60);
+            if bar_mode {
+                obj.set_default_size(0, 32);
+            } else {
+                obj.set_default_size(600, 60);
+            }
             obj.set_resizable(true);
 
             // Configure the horizontal items box
             self.items_box
                 .set_orientation(gtk4::Orientation::Horizontal);
-            self.items_box.set_spacing(4);
+            self.items_box.set_spacing(if bar_mode { 2 } else { 4 });
 
             // Set accessible role for the items container
             self.items_box
@@ -119,6 +142,39 @@ mod imp {
 
             obj.set_child(Some(&self.main_box));
 
+            // Apply mode-specific CSS
+            if bar_mode {
+                obj.add_css_class("bar-mode");
+                let css = gtk4::CssProvider::new();
+                css.load_from_string(
+                    ".bar-mode {
+                        background-color: rgba(30, 30, 30, 0.92);
+                        border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+                        padding: 2px 8px;
+                        min-height: 28px;
+                    }
+                    .bar-mode .module-item-widget {
+                        padding: 2px 6px;
+                        border-radius: 4px;
+                        min-height: 24px;
+                    }
+                    .bar-mode .module-item-widget:hover {
+                        background-color: rgba(255, 255, 255, 0.08);
+                    }
+                    .bar-mode .module-item-widget:focus {
+                        outline: 2px solid alpha(@accent_color, 0.7);
+                        outline-offset: -2px;
+                    }",
+                );
+                gtk4::style_context_add_provider_for_display(
+                    &gdk::Display::default().unwrap(),
+                    &css,
+                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+            } else {
+                obj.add_css_class("popup-mode");
+            }
+
             // Set up keyboard handling for left/right navigation and escape
             let key_controller = gtk4::EventControllerKey::new();
             key_controller.connect_key_pressed(glib::clone!(
@@ -138,7 +194,14 @@ mod imp {
 
                     match keyval {
                         gdk::Key::Escape => {
-                            obj.close();
+                            if obj.imp().bar_mode.get() {
+                                // In bar mode, release keyboard instead of closing
+                                if gtk4_layer_shell::is_supported() {
+                                    obj.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::None);
+                                }
+                            } else {
+                                obj.close();
+                            }
                             glib::Propagation::Stop
                         }
                         gdk::Key::Left => {
@@ -158,42 +221,47 @@ mod imp {
             // Close window when focus leaves (but not when using menus/popovers)
             // Only close after the window has been focused at least once (handles
             // compositors like Niri where fullscreen windows prevent initial focus)
-            obj.connect_notify_local(Some("is-active"), |window, _| {
-                let imp = window.imp();
+            // In bar mode, skip this entirely — the bar stays open.
+            if !bar_mode {
+                obj.connect_notify_local(Some("is-active"), |window, _| {
+                    let imp = window.imp();
 
-                if window.is_active() {
-                    imp.has_been_focused.set(true);
-                    // Cancel any pending close since we're active again
-                    imp.pending_close_id.set(0);
-                } else if imp.has_been_focused.get() && imp.open_popover_count.get() == 0 {
-                    // Check if close is temporarily suppressed (popover just closed)
-                    if let Some(until) = imp.suppress_close_until.get() {
-                        if std::time::Instant::now() < until {
-                            return;
-                        }
-                    }
-                    // Instead of closing immediately, schedule a delayed close.
-                    // This allows key events that triggered the focus loss to cancel the close.
-                    // The issue: pressing arrow keys can cause is-active to become false
-                    // BEFORE the key handler runs, so we need to give the key handler time.
-                    let close_id = imp.pending_close_id.get().wrapping_add(1).max(1);
-                    imp.pending_close_id.set(close_id);
-
-                    glib::timeout_add_local_once(
-                        std::time::Duration::from_millis(150),
-                        glib::clone!(
-                            #[weak]
-                            window,
-                            move || {
-                                let imp = window.imp();
-                                if imp.pending_close_id.get() == close_id && !window.is_active() {
-                                    window.close();
-                                }
+                    if window.is_active() {
+                        imp.has_been_focused.set(true);
+                        // Cancel any pending close since we're active again
+                        imp.pending_close_id.set(0);
+                    } else if imp.has_been_focused.get() && imp.open_popover_count.get() == 0 {
+                        // Check if close is temporarily suppressed (popover just closed)
+                        if let Some(until) = imp.suppress_close_until.get() {
+                            if std::time::Instant::now() < until {
+                                return;
                             }
-                        ),
-                    );
-                }
-            });
+                        }
+                        // Instead of closing immediately, schedule a delayed close.
+                        // This allows key events that triggered the focus loss to cancel the close.
+                        // The issue: pressing arrow keys can cause is-active to become false
+                        // BEFORE the key handler runs, so we need to give the key handler time.
+                        let close_id = imp.pending_close_id.get().wrapping_add(1).max(1);
+                        imp.pending_close_id.set(close_id);
+
+                        glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(150),
+                            glib::clone!(
+                                #[weak]
+                                window,
+                                move || {
+                                    let imp = window.imp();
+                                    if imp.pending_close_id.get() == close_id
+                                        && !window.is_active()
+                                    {
+                                        window.close();
+                                    }
+                                }
+                            ),
+                        );
+                    }
+                });
+            }
         }
     }
 
@@ -210,7 +278,12 @@ glib::wrapper! {
 }
 
 impl WayTrayWindow {
-    pub fn new(app: &gtk4::Application) -> Self {
+    pub fn new(app: &gtk4::Application, bar_mode: bool) -> Self {
+        // Set bar_mode before constructed() runs — use a thread-local to pass it
+        // since GObject construction doesn't allow custom constructor args directly.
+        // We set it on imp after build, but before connect_to_daemon. However,
+        // constructed() has already run by then. So we use a thread-local.
+        BAR_MODE_INIT.set(bar_mode);
         let window: Self = glib::Object::builder().property("application", app).build();
 
         // Initialize connection to daemon
@@ -241,6 +314,28 @@ impl WayTrayWindow {
                         "Failed to connect to daemon: {}\n\nMake sure waytray-daemon is running.",
                         e
                     ));
+                }
+            }
+        });
+    }
+
+    /// Listen for item changes from the daemon
+    fn listen_for_changes(&self, client: Arc<DaemonClient>) {
+        let window = self.clone();
+
+        glib::spawn_future_local(async move {
+            loop {
+                // Listen for both legacy and module signals
+                match client.wait_for_items_changed().await {
+                    Ok(()) => {
+                        tracing::debug!("Items changed, refreshing");
+                        window.refresh_items().await;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to receive item changes: {}", e);
+                        // Wait a bit before retrying
+                        glib::timeout_future(std::time::Duration::from_secs(1)).await;
+                    }
                 }
             }
         });
@@ -456,28 +551,6 @@ impl WayTrayWindow {
         None
     }
 
-    /// Listen for item changes from the daemon
-    fn listen_for_changes(&self, client: Arc<DaemonClient>) {
-        let window = self.clone();
-
-        glib::spawn_future_local(async move {
-            loop {
-                // Listen for both legacy and module signals
-                match client.wait_for_items_changed().await {
-                    Ok(()) => {
-                        tracing::debug!("Items changed, refreshing");
-                        window.refresh_items().await;
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to receive item changes: {}", e);
-                        // Wait a bit before retrying
-                        glib::timeout_future(std::time::Duration::from_secs(1)).await;
-                    }
-                }
-            }
-        });
-    }
-
     /// Activate a module item (invoke default action)
     fn activate_item(&self, widget: &ModuleItemWidget) {
         let Some(item_id) = widget.item_id() else {
@@ -596,24 +669,27 @@ impl WayTrayWindow {
                             }
 
                             // Schedule a check after suppression period - if focus didn't return, close
-                            glib::timeout_add_local_once(
-                                std::time::Duration::from_millis(600),
-                                glib::clone!(
-                                    #[weak]
-                                    window,
-                                    move || {
-                                        let imp = window.imp();
-                                        if let Some(until) = imp.suppress_close_until.get() {
-                                            if until == suppress_until
-                                                && !window.is_active()
-                                                && imp.open_popover_count.get() == 0
-                                            {
-                                                window.close();
+                            // (only in popup mode — bar mode stays open)
+                            if !imp.bar_mode.get() {
+                                glib::timeout_add_local_once(
+                                    std::time::Duration::from_millis(600),
+                                    glib::clone!(
+                                        #[weak]
+                                        window,
+                                        move || {
+                                            let imp = window.imp();
+                                            if let Some(until) = imp.suppress_close_until.get() {
+                                                if until == suppress_until
+                                                    && !window.is_active()
+                                                    && imp.open_popover_count.get() == 0
+                                                {
+                                                    window.close();
+                                                }
                                             }
                                         }
-                                    }
-                                ),
-                            );
+                                    ),
+                                );
+                            }
                         }
                     ));
 

@@ -20,9 +20,10 @@ fn main() -> glib::ExitCode {
         )
         .init();
 
-    tracing::info!("Starting WayTray client");
+    let bar_mode = std::env::args().any(|a| a == "--bar");
+    tracing::info!("Starting WayTray client (bar_mode={})", bar_mode);
 
     // Run the GTK application
-    let app = app::WayTrayApp::new();
+    let app = app::WayTrayApp::new(bar_mode);
     app.run()
 }
